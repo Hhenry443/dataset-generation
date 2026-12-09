@@ -33,7 +33,11 @@ add_executable(ds-gen
 )
 
 target_link_libraries(ds-gen PRIVATE imgui)
-target_include_directories(ds-gen PRIVATE include)
+target_include_directories(ds-gen PRIVATE
+    include
+    ${CMAKE_SOURCE_DIR}/external/stb
+)
+#Hopefully fixes an issue with the preview includes
 target_compile_options(ds-gen PRIVATE
     -Wall -Wextra -Wconversion -Wsign-conversion -pedantic-errors
 )

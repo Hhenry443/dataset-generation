@@ -10,6 +10,16 @@
 #include <future>
 #include <math.h>
 
+#include <atomic>
+#include <memory>
+#include <filesystem>
+#include <chrono>
+#include <cstdio>
+
+//For some reason this import is being difficult
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
+
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
@@ -65,6 +75,20 @@ struct Job {
     std::atomic<bool> running = false;
 };
 
+struct PreviewState {
+    std::future<void> future;
+    bool running = false;
+    bool ready = false;
+    bool failed = false;
+
+    GLuint texture = 0;
+    int width = 0;
+    int height = 0;
+
+    std::string image_path = "output/preview/image_0.jpg";
+};
+
+
 static void glfw_error_callback(int error, const char* description)
 {
     fprintf(stderr, "GLFW Error %d: %s\n", error, description);
@@ -81,7 +105,9 @@ void startJob(Job& J) {
     ? "HIP_VISIBLE_DEVICES=-1 "
     : "ROCR_VISIBLE_DEVICES=0 ";
 
-    std::string output_dir = "output/" + J.name;
+    std::string output_dir = J.JP.output_dir;
+    // CHANGE!! i changeg the way the output director is made so the preview stuff can specify its own directory
+    // ALso i was looking and saw that the existing batch code for each worker already has it like this so hopefully it should make it more consistant :)
 
     std::string cmd = "./blender/.venv/bin/blenderproc run " + J.JP.filename //This differs between us
         + " --output-dir " + output_dir
@@ -151,6 +177,42 @@ bool checkFinished(std::vector<std::future<void>> &f) {
             return false;
         }
     }
+
+    return true;
+}
+
+bool loadPreviewImage(PreviewState& preview) {
+
+    // Remove the previous texture if one exists.
+    if (preview.texture != 0) {
+        glDeleteTextures(1, &preview.texture);
+        preview.texture = 0;
+    };
+
+    int channels;
+
+    stbi_set_flip_vertically_on_load(false);
+
+    // Load the rendered jpg.
+    unsigned char* image = stbi_load(preview.image_path.c_str(), &preview.width, &preview.height, &channels, 4);
+
+    if (image == nullptr) {
+        std::cerr << "failed to load the preview image: " << stbi_failure_reason() << std::endl;
+        return false;
+    }
+
+    // Create an OpenGL texture.
+    glGenTextures(1, &preview.texture);
+    glBindTexture(GL_TEXTURE_2D, preview.texture);
+
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, preview.width, preview.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, image );
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    stbi_image_free(image);
 
     return true;
 }
@@ -225,6 +287,10 @@ int main() {
     std::time_t begin_time;
     std::time_t total_time;
 
+    // for the Preview state
+    PreviewState preview;
+    std::unique_ptr<Job> preview_job;
+
     // Main loop
     while (!glfwWindowShouldClose(window))
     {
@@ -252,8 +318,6 @@ int main() {
 
             static bool running = false;
             static float progress = 0.0f;
-
-            static std::future<bool> fut;
             
             ImGui::Begin("Dataset Generation");
 
@@ -309,6 +373,97 @@ int main() {
             if (ImGui::CollapsingHeader("Model Arguments")) {
                 ImGui::InputText("Model Category", &JP.model_category);
                 ImGui::InputText("Model ID", &JP.model_id);
+            }
+        
+            ImGui::Separator();
+            ImGui::Text("Preview");
+
+            ImGui::TextWrapped("Generate one image using the current settings before starting the full dataset.");
+
+            ImGui::BeginDisabled(running || preview.running);
+
+            if (ImGui::Button("Generate Preview")) {
+
+                // Copy the current GUI settings.
+                JobParams preview_params = JP;
+                preview_params.filename = "./blender/test_render.py"; //just using the python script to render it
+                preview_params.num_images = 1;
+                preview_params.output_dir = "output/preview";
+                preview_params.seed = JP.seed;
+                preview_params.use_cpu = false; //it is NOT counted as a batch worker
+
+                // Remove the previous preview output.
+                std::filesystem::remove_all("output/preview");
+                std::filesystem::create_directories("output/preview");
+
+                preview.ready = false;
+                preview.failed = false;
+                preview.running = true;
+
+                // Create a separate preview job.
+                preview_job = std::make_unique<Job>("Preview", 0, 0, 1, std::move(preview_params));
+
+                // Run asynchronously so the GUI does not freeze.
+                preview.future = std::async(
+                    std::launch::async,
+                    startJob,
+                    std::ref(*preview_job)
+                );
+            }
+
+            ImGui::EndDisabled();
+
+            if (preview.running) {
+
+                // Check whether the rendering process has finished.
+                if (preview.future.valid() &&
+                    preview.future.wait_for(std::chrono::seconds(0))
+                        == std::future_status::ready) {
+
+                    preview.future.get();
+                    preview.running = false;
+                    preview.ready = loadPreviewImage(preview);
+                    preview.failed = !preview.ready;
+                }
+            }
+
+            if (preview.running) {
+                ImGui::Text("rednering a preview");
+            }
+
+            else if (preview.failed) {
+
+                ImGui::Text("The preview generation failed");
+                ImGui::TextWrapped("look in the terminal to see if it was a blenderproc problem");
+
+            }
+
+            else if (preview.ready) {
+
+                ImGui::Separator();
+
+                ImGui::Text("Generated Preview");
+
+                // Calculate a display size that keeps the image aspect ratio
+                float max_width = 400.0f;
+                float scale = max_width / (float)preview.width;
+
+                float display_width = preview.width * scale;
+                float display_height = preview.height * scale;
+
+                ImGui::Image(
+                    (ImTextureID)(intptr_t)preview.texture,
+                    ImVec2(display_width, display_height),
+                    ImVec2(0, 0),
+                    ImVec2(1, 1)
+                );
+
+                ImGui::Text(
+                    "Resolution: %d x %d",
+                    preview.width,
+                    preview.height
+                );
+
             }
 
             ImGui::BeginDisabled(running);
@@ -391,6 +546,12 @@ int main() {
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
         glfwSwapBuffers(window);
+    }
+
+    // Cleaning up the preview stuff
+    if (preview.texture != 0) {
+        glDeleteTextures(1, &preview.texture);
+        preview.texture = 0;
     }
 
     // Cleanup
